@@ -6,23 +6,12 @@
     holding buffers for the duration of a data transfer."
 )]
 
-use j2::config_wifi;
-use j2::connection;
-use j2::net_task;
-use j2::sense_task;
-use j2::udp_broadcast;
+use j2::rm690b0::RM690B0;
+use j2::{config_wifi, connection, display_config, net_task, sense_task, udp_broadcast};
 
 use embassy_executor::Spawner;
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
-use embassy_sync::mutex::Mutex;
-
-use esp_hal::{
-    clock::CpuClock,
-    spi::master::{Config as SpiConfig, Spi},
-    timer::systimer::SystemTimer,
-    Async,
-};
-
+use embassy_time::Timer;
+use esp_hal::{clock::CpuClock, timer::systimer::SystemTimer};
 use rtt_target::rprintln;
 use static_cell::StaticCell;
 
@@ -41,10 +30,29 @@ esp_bootloader_esp_idf::esp_app_desc!();
 async fn main(spawner: Spawner) {
     // generator version: 0.5.0
 
-    rtt_target::rtt_init_print!();
+    // Channel 0 carries the `rprintln!` text log, channel 1 (named "defmt") carries
+    // defmt frames; probe-rs decodes the channel named "defmt" as defmt log output.
+    let channels = rtt_target::rtt_init! {
+        up: {
+            0: {
+                size: 1024,
+                mode: rtt_target::ChannelMode::NoBlockSkip,
+                name: "Terminal"
+            }
+            1: {
+                size: 1024,
+                mode: rtt_target::ChannelMode::NoBlockSkip,
+                name: "defmt"
+            }
+        }
+    };
+    rtt_target::set_print_channel(channels.up.0);
+    rtt_target::set_defmt_channel(channels.up.1);
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+
+    defmt::info!("j2 starting");
 
     esp_alloc::heap_allocator!(size: 64 * 1024);
     esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 64 * 1024);
@@ -54,19 +62,6 @@ async fn main(spawner: Spawner) {
 
     rprintln!("Embassy initialized!");
 
-    #[allow(dead_code)]
-    static QUAD_SPI: StaticCell<Mutex<NoopRawMutex, Spi<'static, Async>>> = StaticCell::new();
-    #[allow(unused_variables)]
-    let quad_spi = Spi::new(peripherals.SPI2, SpiConfig::default())
-        .expect("Failed to initialize QuadSPI bus")
-        .with_mosi(peripherals.GPIO14)
-        .with_miso(peripherals.GPIO10)
-        .with_sck(peripherals.GPIO15)
-        .with_cs(peripherals.GPIO11)
-        .with_sio2(peripherals.GPIO16)
-        .with_sio3(peripherals.GPIO12)
-        .with_dma(peripherals.DMA_CH0);
-
     let (stack, wifi_controller, runner) =
         config_wifi(peripherals.RNG, peripherals.TIMG0, peripherals.WIFI);
 
@@ -74,9 +69,184 @@ async fn main(spawner: Spawner) {
     spawner.spawn(net_task(runner)).ok();
     spawner.spawn(udp_broadcast(stack)).ok();
 
-    spawner.must_spawn(sense_task(
-        peripherals.I2C0,
-        peripherals.GPIO6,
-        peripherals.GPIO7,
-    ));
+    // spawner.must_spawn(sense_task(
+    //     peripherals.I2C0,
+    //     peripherals.GPIO6,
+    //     peripherals.GPIO7,
+    // ));
+
+    // Initialize the 2.41" AMOLED over QSPI (36 MHz).
+    let display = display_config(
+        peripherals.GPIO14,
+        peripherals.GPIO10,
+        peripherals.GPIO15,
+        peripherals.GPIO11,
+        peripherals.GPIO16,
+        peripherals.GPIO12,
+        peripherals.GPIO13,
+        peripherals.GPIO9,
+        peripherals.DMA_CH0,
+        peripherals.SPI2,
+    )
+    .await
+    .expect("failed to initialize the display");
+
+    rprintln!(
+        "Display ready: {}x{} px, brightness {}",
+        display.width(),
+        display.height(),
+        display.brightness()
+    );
+
+    // Re-anchor the driver to 'static so it can live in a static cell and be
+    // shared with APIs that require a 'static DrawTarget (mousefood).
+    //
+    // Safe: this task is the sole owner of SPI2, DMA_CH0 and the display
+    // pins for the rest of the program.
+    let display = unsafe { display.into_static() };
+
+    static DISPLAY: StaticCell<RM690B0<'static>> = StaticCell::new();
+    let display = DISPLAY.init(display);
+
+    // Demo 1: embedded-graphics primitives.
+    embedded_graphics_demo(display).await;
+
+    // Demo 2: mousefood terminal backend on the same target.
+    mousefood_demo(display);
+}
+
+/// Draws a few embedded-graphics primitives (text, rectangles, circle,
+/// triangle) and holds them on screen for a couple of seconds.
+async fn embedded_graphics_demo(display: &mut RM690B0<'static>) {
+    use embedded_graphics::{
+        mono_font::{ascii::FONT_10X20, MonoTextStyle},
+        pixelcolor::Rgb565,
+        prelude::*,
+        primitives::{Circle, PrimitiveStyleBuilder, Rectangle, Triangle},
+        text::{Baseline, Text},
+    };
+
+    display.clear(Rgb565::new(5, 5, 20)).expect("clear failed");
+
+    let title_style = MonoTextStyle::new(&FONT_10X20, Rgb565::new(80, 255, 120));
+    Text::with_baseline(
+        "LilyGo T4-S3 / RM690B0",
+        Point::new(20, 20),
+        title_style,
+        Baseline::Top,
+    )
+    .draw(display)
+    .expect("text draw failed");
+
+    // A row of colored panels (fast path: fill_solid -> fill_contiguous).
+    let palette = [
+        Rgb565::new(255, 64, 96),
+        Rgb565::new(255, 160, 0),
+        Rgb565::new(0, 200, 80),
+        Rgb565::new(0, 128, 255),
+        Rgb565::new(160, 0, 255),
+    ];
+    for (i, color) in palette.iter().enumerate() {
+        let x = 20 + (i * 112) as i32;
+        Rectangle::new(Point::new(x, 90), Size::new(100, 120))
+            .into_styled(
+                PrimitiveStyleBuilder::new()
+                    .fill_color(*color)
+                    .stroke_color(Rgb565::WHITE)
+                    .stroke_width(2)
+                    .build(),
+            )
+            .draw(display)
+            .expect("rectangle draw failed");
+    }
+
+    Circle::new(Point::new(300, 300), 160)
+        .into_styled(
+            PrimitiveStyleBuilder::new()
+                .stroke_color(Rgb565::WHITE)
+                .stroke_width(3)
+                .fill_color(Rgb565::new(30, 30, 80))
+                .build(),
+        )
+        .draw(display)
+        .expect("circle draw failed");
+
+    Triangle::new(
+        Point::new(120, 260),
+        Point::new(240, 260),
+        Point::new(180, 380),
+    )
+    .into_styled(
+        PrimitiveStyleBuilder::new()
+            .stroke_color(Rgb565::CYAN)
+            .stroke_width(2)
+            .fill_color(Rgb565::new(0, 40, 60))
+            .build(),
+    )
+    .draw(display)
+    .expect("triangle draw failed");
+
+    rprintln!("embedded-graphics demo rendered");
+    Timer::after_millis(2000).await;
+}
+
+/// Runs a small terminal-style frame through `mousefood::EmbeddedBackend`,
+/// which draws directly into the `DrawTarget` implementation of the panel.
+///
+/// Note: the full `ratatui::Terminal` double-buffers every cell in a heap
+/// buffer (~500 kB for 600x450), which does not fit in internal RAM on this
+/// esp-hal version (PSRAM support is quad-only here, the T4-S3 has OPI).
+/// Drawing backend cells directly keeps the demo heap-light; switch to a
+/// real `ratatui` app once PSRAM is enabled.
+fn mousefood_demo(display: &mut RM690B0<'static>) {
+    use alloc::boxed::Box;
+    use alloc::string::ToString;
+    use alloc::vec::Vec;
+    use mousefood::{EmbeddedBackend, EmbeddedBackendConfig};
+    use ratatui_core::backend::Backend;
+    use ratatui_core::buffer::Cell;
+    use ratatui_core::style::{Color, Style};
+
+    let config = EmbeddedBackendConfig {
+        // The backend already draws into the panel; nothing extra to do.
+        flush_callback: Box::new(|_display: &mut RM690B0<'static>| {}),
+        ..Default::default()
+    };
+    let mut backend = EmbeddedBackend::new(display, config);
+
+    backend.clear().expect("backend clear failed");
+
+    let lines: [(&str, Style); 3] = [
+        ("Mousefood on RM690B0", Style::default().fg(Color::Yellow)),
+        (
+            "embedded-graphics DrawTarget",
+            Style::default().fg(Color::Cyan),
+        ),
+        (
+            "QSPI @ 36 MHz, 600x450x16",
+            Style::default().fg(Color::White),
+        ),
+    ];
+    for (row, (line, style)) in lines.iter().enumerate() {
+        let mut cells: Vec<Cell> = Vec::new();
+        for ch in line.chars() {
+            let mut cell = Cell::default();
+            cell.set_symbol(&ch.to_string());
+            cell.set_style(*style);
+            cells.push(cell);
+        }
+        let items = cells
+            .iter()
+            .enumerate()
+            .map(|(i, cell)| (i as u16, row as u16, cell));
+        backend.draw(items).expect("backend draw failed");
+    }
+
+    backend
+        .set_cursor_position((10, 5))
+        .expect("cursor position failed");
+    backend.show_cursor().expect("show cursor failed");
+    backend.flush().expect("backend flush failed");
+
+    rprintln!("mousefood demo rendered");
 }
