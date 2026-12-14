@@ -80,12 +80,22 @@ optional command phase, an optional address phase and an optional data
 phase; each phase runs on 1 or 4 lines. The C driver uses exactly two
 shapes, both ported verbatim:
 
+> **Note — the command and address phases are single-line, not quad.** The C
+> driver sets `SPI_TRANS_MULTILINE_CMD`/`SPI_TRANS_MULTILINE_ADDR` on register
+> writes, which reads like "quad" but actually means *"same line count as the
+> data phase."* Those transactions carry no `SPI_TRANS_MODE_QIO`, so the data
+> phase is single-line and the command/address phases collapse to one line too
+> (1-1-1). The pixel path sets `MODE_QIO` but no MULTILINE flags, so its
+> command/address stay single-line while the data is quad (1-1-4). Driving the
+> command/address on four lines instead makes the panel sample a garbled command
+> and reject every write — blank screen.
+
 ### 1. Register write (`writeCommand`)
 
 | Phase | Bits | Lines | Value |
 |---|---|---|---|
-| Command | 8 | Quad | `0x02` (SPI write) |
-| Address | 24 | Quad | `register << 8` |
+| Command | 8 | Single | `0x02` (SPI write) |
+| Address | 24 | Single | `register << 8` |
 | Data | 8·N | Single | parameter bytes (0–5) |
 
 CS (GPIO11) is cycled low/high around the whole transaction.
@@ -97,8 +107,8 @@ Zero-length data is valid (e.g. the `RAMWR` `0x2C` prime in
 
 | Phase | Bits | Lines | Value |
 |---|---|---|---|
-| Command | 8 | Quad | `0x32` (QSPI fast write) |
-| Address | 24 | Quad | `0x002C00` (RAMWR in bits [15:8]) |
+| Command | 8 | Single | `0x32` (QSPI fast write) |
+| Address | 24 | Single | `0x002C00` (RAMWR in bits [15:8]) |
 | Data | 16·N | Quad | RGB565 pixels, little-endian u16, MSB-first |
 
 - CS is asserted **once** and held across the header plus **all** data
@@ -232,7 +242,7 @@ The C driver packs each entry's `len` as `data_count | 0x20 (10 ms) |
 
 | Rot | MADCTL (`0x36`) | offset (x, y) | logical W×H |
 |---|---|---|---|
-| 0 | `MX\|MV` = `0x60` | (0, 16) | 600×450 |
+| 0 | `MX\|MV` = `0x60` | (0, 16) | 450×600 |
 | 1 | `RGB` = `0x00` | (16, 0) | 450×600 |
 | 2 | `MV\|MY` = `0xA0` | (0, 16) | 600×450 |
 | 3 | `MX\|MY` = `0xC0` | (16, 0) | 450×600 |
@@ -428,8 +438,8 @@ Every wire-level detail was checked against `LilyGo-AMOLED.cpp` /
 | Clock | 36 MHz | `Rate::from_mhz(36)` | ✅ |
 | Mode / bit order | `SPI_MODE0`, MSBFIRST | `Config::default()` = `Mode::_0`, MSB-first | ✅ |
 | cmd / addr width | 8 / 24 bits | `Command::_8Bit` / `Address::_24Bit` | ✅ |
-| Register write shape | cmd `0x02` quad, addr `reg<<8` quad, data single | identical | ✅ |
-| Pixel write shape | cmd `0x32` quad, addr `0x002C00` quad, data quad | identical | ✅ |
+| Register write shape | cmd `0x02` single, addr `reg<<8` single, data single (1-1-1) | identical | ✅ |
+| Pixel write shape | cmd `0x32` single, addr `0x002C00` single, data quad (1-1-4) | identical | ✅ |
 | CS during pixel stream | asserted across header + chunks | `cs_assert`/`cs_deassert` around stream | ✅ |
 | Chunk size | 16384 px (`SEND_BUF_SIZE`) | 16368 px (esp-hal 32736 B limit) | ✅ (≤ C) |
 | Reset | HIGH 200 / LOW 300 / HIGH 200 ms | identical | ✅ |

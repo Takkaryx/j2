@@ -43,8 +43,10 @@ pub(super) const ROTATIONS: [Rotation; 4] = [
         madctl: MADCTL_MX | MADCTL_MV,
         offset_x: 0,
         offset_y: 16,
-        width: PANEL_WIDTH,
-        height: PANEL_HEIGHT,
+        // Matches the C driver's `AMOLED_241` rotation 0 (`_width = display.height`,
+        // `_height = display.width`), i.e. 450x600 — not 600x450.
+        width: PANEL_HEIGHT,
+        height: PANEL_WIDTH,
     },
     Rotation {
         madctl: 0x00,
