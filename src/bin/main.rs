@@ -6,12 +6,20 @@
     holding buffers for the duration of a data transfer."
 )]
 
-use j2::rm690b0::RM690B0;
-use j2::{config_wifi, connection, display_config, net_task, sense_task, udp_broadcast};
+use j2::i2c_bus::{SharedI2cBus, SharedI2cDevice};
+use j2::rm690b0::{FRAMEBUFFER_PIXELS, RM690B0};
+use j2::{
+    config_wifi, connection, display_config, net_task, sense_task, touch_config, udp_broadcast,
+};
 
 use embassy_executor::Spawner;
+use embassy_sync::mutex::Mutex;
 use embassy_time::Timer;
-use esp_hal::{clock::CpuClock, timer::systimer::SystemTimer};
+use esp_hal::{
+    clock::CpuClock,
+    i2c::master::{Config as I2cConfig, I2c},
+    timer::systimer::SystemTimer,
+};
 use rtt_target::rprintln;
 use static_cell::StaticCell;
 
@@ -69,11 +77,33 @@ async fn main(spawner: Spawner) {
     spawner.spawn(net_task(runner)).ok();
     spawner.spawn(udp_broadcast(stack)).ok();
 
-    // spawner.must_spawn(sense_task(
-    //     peripherals.I2C0,
-    //     peripherals.GPIO6,
-    //     peripherals.GPIO7,
-    // ));
+    // Shared I2C0 bus on GPIO6 (SDA) / GPIO7 (SCL) used by both the onboard
+    // CST226SE touch controller and external QWIIC sensors (SCD4x).
+    let i2c = I2c::new(peripherals.I2C0, I2cConfig::default())
+        .expect("failed to begin I2C0")
+        .with_sda(peripherals.GPIO6)
+        .with_scl(peripherals.GPIO7)
+        .into_async();
+    static I2C_BUS: StaticCell<SharedI2cBus> = StaticCell::new();
+    let i2c_bus = I2C_BUS.init(Mutex::new(i2c));
+
+    spawner.must_spawn(sense_task(SharedI2cDevice::new(i2c_bus)));
+
+    // Carve the 540 KB RGB565 display framebuffer from the T4-S3's 8 MB OPI PSRAM.
+    let (psram_ptr, psram_len) = esp_hal::psram::psram_raw_parts(&peripherals.PSRAM);
+    rprintln!("PSRAM detected: {} bytes at {:p}", psram_len, psram_ptr);
+    assert!(
+        psram_len >= FRAMEBUFFER_PIXELS * core::mem::size_of::<u16>(),
+        "OPI PSRAM too small or not initialized (got {psram_len} bytes)"
+    );
+    assert!(
+        (psram_ptr as usize) % core::mem::align_of::<u16>() == 0,
+        "PSRAM base pointer not 2-byte aligned"
+    );
+    // Safe: `peripherals.PSRAM` is exclusively owned here and never added to the
+    // global heap, so no other code aliases this PSRAM region.
+    let framebuffer: &'static mut [u16] =
+        unsafe { core::slice::from_raw_parts_mut(psram_ptr as *mut u16, FRAMEBUFFER_PIXELS) };
 
     // Initialize the 2.41" AMOLED over QSPI (36 MHz).
     let display = display_config(
@@ -87,6 +117,7 @@ async fn main(spawner: Spawner) {
         peripherals.GPIO9,
         peripherals.DMA_CH0,
         peripherals.SPI2,
+        framebuffer,
     )
     .await
     .expect("failed to initialize the display");
@@ -113,6 +144,105 @@ async fn main(spawner: Spawner) {
 
     // Demo 2: mousefood terminal backend on the same target.
     mousefood_demo(display);
+
+    // Initialize the CST226SE capacitive touch controller on the shared I2C0 bus.
+    {
+        use alloc::format;
+        use embedded_graphics::{
+            mono_font::{ascii::FONT_10X20, MonoTextStyle},
+            pixelcolor::Rgb565,
+            prelude::*,
+            primitives::{Circle, PrimitiveStyle, Rectangle},
+            text::{Baseline, Text},
+        };
+
+        match touch_config(
+            SharedI2cDevice::new(i2c_bus),
+            peripherals.GPIO17,
+            peripherals.GPIO8,
+        )
+        .await
+        {
+            Ok(mut touch) => {
+                touch.set_rotation(display.rotation());
+                let info = touch.info();
+                let status = format!(
+                    "Touch ready: {} ({}x{}) fw 0x{:08X}",
+                    info.model, info.resolution_x, info.resolution_y, info.fw_version
+                );
+                rprintln!("{}", status);
+                let _ = Text::with_baseline(
+                    &status,
+                    Point::new(10, 90),
+                    MonoTextStyle::new(&FONT_10X20, Rgb565::GREEN),
+                    Baseline::Top,
+                )
+                .draw(display);
+                let _ = display.flush();
+
+                // Interactive touch loop: draw a cyan marker at each touch point
+                // and display the latest coordinates.
+                loop {
+                    match touch.next_touch().await {
+                        Ok(report) => {
+                            if report.home_button {
+                                rprintln!("Touch: home button");
+                            }
+                            for pt in report.points() {
+                                rprintln!(
+                                    "Touch id={} ({}, {}) pressure={} event={}",
+                                    pt.id,
+                                    pt.x,
+                                    pt.y,
+                                    pt.pressure,
+                                    pt.event
+                                );
+                                let _ = Circle::with_center(
+                                    Point::new(pt.x as i32, pt.y as i32),
+                                    10,
+                                )
+                                .into_styled(PrimitiveStyle::with_fill(Rgb565::CYAN))
+                                .draw(display);
+                            }
+                            if let Some(pt) = report.first() {
+                                let _ = Rectangle::new(Point::new(10, 120), Size::new(340, 24))
+                                    .into_styled(PrimitiveStyle::with_fill(Rgb565::BLACK))
+                                    .draw(display);
+                                let coord = format!("X: {:3}  Y: {:3}  P: {:3}", pt.x, pt.y, pt.pressure);
+                                let _ = Text::with_baseline(
+                                    &coord,
+                                    Point::new(10, 120),
+                                    MonoTextStyle::new(&FONT_10X20, Rgb565::WHITE),
+                                    Baseline::Top,
+                                )
+                                .draw(display);
+                            }
+                            let _ = display.flush();
+                        }
+                        Err(e) => {
+                            rprintln!("Touch read error: {}", e);
+                            Timer::after_millis(50).await;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("Touch init failed: {}", e);
+                rprintln!("{}", msg);
+                let _ = Text::with_baseline(
+                    &msg,
+                    Point::new(10, 90),
+                    MonoTextStyle::new(&FONT_10X20, Rgb565::RED),
+                    Baseline::Top,
+                )
+                .draw(display);
+                let _ = display.flush();
+                loop {
+                    Timer::after_secs(1).await;
+                }
+            }
+        }
+    }
 }
 
 /// Draws a few embedded-graphics primitives (text, rectangles, circle,
@@ -120,15 +250,17 @@ async fn main(spawner: Spawner) {
 async fn embedded_graphics_demo(display: &mut RM690B0<'static>) {
     use embedded_graphics::{
         mono_font::{ascii::FONT_10X20, MonoTextStyle},
-        pixelcolor::Rgb565,
+        pixelcolor::{Rgb565, Rgb888},
         prelude::*,
         primitives::{Circle, PrimitiveStyleBuilder, Rectangle, Triangle},
         text::{Baseline, Text},
     };
 
-    display.clear(Rgb565::new(5, 5, 20)).expect("clear failed");
+    display
+        .clear(Rgb565::from(Rgb888::new(5, 5, 20)))
+        .expect("clear failed");
 
-    let title_style = MonoTextStyle::new(&FONT_10X20, Rgb565::new(80, 255, 120));
+    let title_style = MonoTextStyle::new(&FONT_10X20, Rgb565::from(Rgb888::new(80, 255, 120)));
     Text::with_baseline(
         "LilyGo T4-S3 / RM690B0",
         Point::new(20, 20),
@@ -140,11 +272,11 @@ async fn embedded_graphics_demo(display: &mut RM690B0<'static>) {
 
     // A row of colored panels (fast path: fill_solid -> fill_contiguous).
     let palette = [
-        Rgb565::new(255, 64, 96),
-        Rgb565::new(255, 160, 0),
-        Rgb565::new(0, 200, 80),
-        Rgb565::new(0, 128, 255),
-        Rgb565::new(160, 0, 255),
+        Rgb565::from(Rgb888::new(255, 64, 96)),
+        Rgb565::from(Rgb888::new(255, 160, 0)),
+        Rgb565::from(Rgb888::new(0, 200, 80)),
+        Rgb565::from(Rgb888::new(0, 128, 255)),
+        Rgb565::from(Rgb888::new(160, 0, 255)),
     ];
     for (i, color) in palette.iter().enumerate() {
         let x = 20 + (i * 112) as i32;
@@ -160,12 +292,12 @@ async fn embedded_graphics_demo(display: &mut RM690B0<'static>) {
             .expect("rectangle draw failed");
     }
 
-    Circle::new(Point::new(300, 300), 160)
+    Circle::new(Point::new(320, 260), 150)
         .into_styled(
             PrimitiveStyleBuilder::new()
                 .stroke_color(Rgb565::WHITE)
                 .stroke_width(3)
-                .fill_color(Rgb565::new(30, 30, 80))
+                .fill_color(Rgb565::from(Rgb888::new(30, 30, 80)))
                 .build(),
         )
         .draw(display)
@@ -180,11 +312,13 @@ async fn embedded_graphics_demo(display: &mut RM690B0<'static>) {
         PrimitiveStyleBuilder::new()
             .stroke_color(Rgb565::CYAN)
             .stroke_width(2)
-            .fill_color(Rgb565::new(0, 40, 60))
+            .fill_color(Rgb565::from(Rgb888::new(0, 40, 60)))
             .build(),
     )
     .draw(display)
     .expect("triangle draw failed");
+
+    display.flush().expect("flush failed");
 
     rprintln!("embedded-graphics demo rendered");
     Timer::after_millis(2000).await;
@@ -208,8 +342,9 @@ fn mousefood_demo(display: &mut RM690B0<'static>) {
     use ratatui_core::style::{Color, Style};
 
     let config = EmbeddedBackendConfig {
-        // The backend already draws into the panel; nothing extra to do.
-        flush_callback: Box::new(|_display: &mut RM690B0<'static>| {}),
+        flush_callback: Box::new(|display: &mut RM690B0<'static>| {
+            let _ = display.flush();
+        }),
         ..Default::default()
     };
     let mut backend = EmbeddedBackend::new(display, config);

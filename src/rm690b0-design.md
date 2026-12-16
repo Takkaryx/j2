@@ -109,7 +109,7 @@ Zero-length data is valid (e.g. the `RAMWR` `0x2C` prime in
 |---|---|---|---|
 | Command | 8 | Single | `0x32` (QSPI fast write) |
 | Address | 24 | Single | `0x002C00` (RAMWR in bits [15:8]) |
-| Data | 16·N | Quad | RGB565 pixels, little-endian u16, MSB-first |
+| Data | 16·N | Quad | RGB565 pixels, big-endian u16, MSB-first |
 
 - CS is asserted **once** and held across the header plus **all** data
   chunks, then de-asserted (identical to the C driver's
@@ -128,9 +128,12 @@ Zero-length data is valid (e.g. the `RAMWR` `0x2C` prime in
 
 ### RGB565 byte order
 
-`u16` pixels are staged in little-endian memory and transmitted by GDMA in
-memory order, so each pixel goes out low-byte-first — byte-identical to
-the C driver's `writeBytes((uint8_t*)data, …)` on the little-endian S3.
+The RM690B0 panel expects **big-endian** RGB565 on the QSPI wire (high byte
+`RRRRRGGG` first, low byte `GGGBBBBB` second). In the C reference library,
+every frontend swaps bytes before calling `pushColors` (`LV_COLOR_16_SWAP 1`
+in LVGL v8, `lv_draw_sw_rgb565_swap` in LVGL v9, `spr.setSwapBytes(1)` in
+TFT_eSPI). Here, pixels are converted with `.to_be()` when staged into
+`TX_BUF` so GDMA transmits the high byte first.
 
 ### LCD commands used
 
@@ -445,7 +448,7 @@ Every wire-level detail was checked against `LilyGo-AMOLED.cpp` /
 | Reset | HIGH 200 / LOW 300 / HIGH 200 ms | identical | ✅ |
 | Init sequence | 13 entries, `len` delays decoded | identical incl. 10/120 ms delays | ✅ |
 | Pixel format | 16-bit, `0x3A ← 0x55` | same init entry | ✅ |
-| Pixel byte order | LE u16, MSB-first per byte | LE u16 via GDMA | ✅ |
+| Pixel byte order | BE u16 (via `LV_COLOR_16_SWAP 1` / `setSwapBytes(1)`) | BE u16 (`.to_be()` into GDMA staging) | ✅ |
 | Rotations 0–3 | MADCTL + offsets + sizes table | identical table | ✅ |
 | Software CS (`spics_io_num = -1`) | manual GPIO | manual GPIO | ✅ |
 | TE pin | LVGL only | unused | ✅ (by design) |

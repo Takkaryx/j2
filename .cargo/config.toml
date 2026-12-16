@@ -8,6 +8,8 @@ PASSWORD = "PASSWORD"
 # without it, all defmt macros expand to no-ops and the `.defmt` section stays
 # empty, which makes probe-rs fail with "defmt version found, but no .defmt section".
 DEFMT_LOG = "info"
+# The LilyGo T4-S3 uses an ESP32-S3R8 with 8 MB Octal (OPI) PSRAM.
+ESP_HAL_CONFIG_PSRAM_MODE = "octal"
 
 [build]
 rustflags = [

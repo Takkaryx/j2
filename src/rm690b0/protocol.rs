@@ -63,7 +63,7 @@ const DESC_COUNT: usize = 8;
 
 /// DMA descriptors; must live in internal DRAM.
 static mut TX_DESCS: [DmaDescriptor; DESC_COUNT] = [DmaDescriptor::EMPTY; DESC_COUNT];
-/// Staging buffer for outgoing pixels (u16s, little endian).
+/// Staging buffer for outgoing pixels (big-endian RGB565 wire order).
 static mut TX_BUF: [u16; MAX_CHUNK_PX] = [0u16; MAX_CHUNK_PX];
 
 /// Command payloads are tiny (CASET/RASET = 4 bytes, init params <= 5
@@ -254,10 +254,13 @@ impl<'d> SpiHal<'d> {
         self.write_cmd(CMD_RAMWR, &[])
     }
 
-    /// The staging buffer as a mutable slice of 16-bit pixels.
+    /// The staging buffer as a mutable slice of 16-bit wire-order pixels.
     ///
-    /// Pixels are always written little endian, which matches the panel's
-    /// 16-bit pixel format on the little-endian S3.
+    /// The RM690B0 expects big-endian RGB565 on the QSPI wire (high byte
+    /// `RRRRRGGG` first, low byte `GGGBBBBB` second — matching
+    /// `LV_COLOR_16_SWAP 1` / `lv_draw_sw_rgb565_swap` / `setSwapBytes(1)` in
+    /// the LilyGo-AMOLED-Series reference). Callers staging host-order `u16`
+    /// pixels on the little-endian ESP32-S3 must convert with `.to_be()`.
     pub(super) fn tx_pixels(&mut self) -> &mut [u16] {
         let bytes = self.tx_buf.deref_mut().as_mut_slice();
         // `TX_BUF` is a `[u16; N]` static, so the base pointer is aligned.
@@ -317,7 +320,12 @@ impl<'d> SpiHal<'d> {
         while offset < pixels.len() {
             let chunk = core::cmp::min(MAX_CHUNK_PX, pixels.len() - offset);
             let dst = self.tx_pixels();
-            dst[..chunk].copy_from_slice(&pixels[offset..offset + chunk]);
+            for (d, &p) in dst[..chunk]
+                .iter_mut()
+                .zip(&pixels[offset..offset + chunk])
+            {
+                *d = p.to_be();
+            }
             self.stream_tx(chunk, first)?;
             offset += chunk;
             first = false;
